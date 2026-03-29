@@ -17,5 +17,8 @@ wheels/
 !/app/data/.gitkeep
 /app/output/*
 !/app/output/.gitkeep
+/app/cache/*
+!/app/cache/.gitkeep
+
 
 /.devtool
