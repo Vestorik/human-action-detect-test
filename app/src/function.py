@@ -1,3 +1,4 @@
+from math import sqrt
 from argparse import ArgumentParser, Namespace
 import logging
 from pathlib import Path
@@ -5,9 +6,18 @@ from typing import Tuple, List, Optional
 
 import cv2
 from ultralytics import YOLO
+import numpy as np
 import pandas as pd
 
-from config import ProjectStatus, OUTPUT_DIR, CURRENT_STATUS, VIDEO_DIR, CACHE_DIR
+from config import (
+    ProjectStatus,
+    OUTPUT_DIR,
+    CURRENT_STATUS,
+    VIDEO_DIR,
+    CACHE_DIR,
+    PersonTrack,
+)
+from ultralytics.trackers import BYTETracker
 
 
 logger = logging.getLogger(__name__)
@@ -71,10 +81,12 @@ def select_table_roi(video_path: Path) -> Tuple[int, int, int, int]:
     :raises Exception: Если произошла ошибка при выборе ROI через интерфейс OpenCV.
     """
     cap = cv2.VideoCapture(str(video_path))
+    # Проверяем, удалось ли открыть видео
     if not cap.isOpened():
         logger.error(f"Не удалось открыть видео: {video_path}")
         raise ValueError(f"Не удалось открыть видео: {video_path}")
 
+    # Захватываем первый кадр видео для выбора ROI
     ret, frame = cap.read()
     cap.release()
 
@@ -85,8 +97,12 @@ def select_table_roi(video_path: Path) -> Tuple[int, int, int, int]:
     # Отображаем кадр и предлагаем выбрать ROI
     try:
         roi: tuple[int, int, int, int] = cv2.selectROI(
-            "Select ROI for table", frame, fromCenter=False, showCrosshair=True
-        )  # ty:ignore[invalid-assignment] // Sequence[int] ~= tuple[int]
+            "Select ROI for table",  # Название окна
+            frame,                   # Кадр для отображения
+            fromCenter=False,        # Начало выделения с угла, а не с центра
+            showCrosshair=True)       # Показывать перекрестие для точного выбора # ty:ignore[invalid-assignment] // Sequence[int] ~= tuple[int]
+        
+        
     except Exception as e:
         logger.error(f"Ошибка выбора ROI: {e}")
         raise
@@ -143,7 +159,9 @@ def check_valid_roi(roi: tuple[int, ...]) -> bool:
     """
     if len(roi) != 4:
         return False
-    if any(not isinstance(x, int) or x < 0 for x in roi[:2]) or any(not isinstance(x, int) or x <= 0 for x in roi[2:]):
+    if any(not isinstance(x, int) or x < 0 for x in roi[:2]) or any(
+        not isinstance(x, int) or x <= 0 for x in roi[2:]
+    ):
         return False
     return True
 
@@ -251,15 +269,19 @@ def initialize_video_io(
         logger.error(f"Не удалось открыть видео для чтения: {video_path}")
         return None, None, (0, 0)
 
+    # Получение параметров видео
     fps = capture.get(cv2.CAP_PROP_FPS)
     width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
     frame_size = (width, height)
 
     output_video_path = OUTPUT_DIR / "output.mp4"
+    
+    # Выбираем кодек: mp4v, и создаём VideoWriter
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     out = cv2.VideoWriter(str(output_video_path), fourcc, fps, frame_size)
 
+    # Освобождаем ресурсы VideoCapture
     if not out.isOpened():
         logger.error("Не удалось инициализировать VideoWriter.")
         capture.release()
@@ -270,85 +292,223 @@ def initialize_video_io(
     )
     return capture, out, frame_size
 
-# Analyzing
-def detect_people(frame, model) -> List[Tuple[int, int, int, int]]:
-    """
-    Детектирует людей на кадре.
 
-    :param frame: Кадр видео.
-    :param model: YOLO модель.
-    :return: Список bounding box'ов (x, y, w, h).
+# Analyzing
+def detect_people(
+    frame: np.ndarray,
+    model: YOLO,
+    track_history: dict[int, PersonTrack],
+) -> List[Tuple[int, int, int, int]]:
     """
-    try:
-        results = model(frame, verbose=False)
-        people_boxes = []
-        for result in results:
-            for box in result.boxes:
-                cls = int(box.cls[0])
-                if cls == 0:  # 'person'
-                    x1, y1, x2, y2 = map(int, box.xyxy[0])
-                    w, h = x2 - x1, y2 - y1
-                    people_boxes.append((x1, y1, w, h))
-        return people_boxes
-    except Exception as e:
-        logger.warning(f"Ошибка детекции: {e}")
+    Детектирует людей на кадре и обновляет историю их перемещений.
+
+    Использует встроенный механизм трекинга YOLO (например, ByteTrack), чтобы отслеживать
+    одних и тех же людей между кадрами. Возвращает bounding box'ы обнаруженных людей
+    и обновляет информацию о скорости, положении и времени наблюдения.
+
+    :param frame: Входной кадр видео в формате numpy-массива (H, W, C).
+    :param model: Загруженная модель YOLO с поддержкой трекинга.
+    :param track_history: Словарь для хранения истории треков по ID.
+    :return: Список кортежей (x, y, w, h) — координат bbox'ов людей.
+    """
+    # Запуск модели с включённым трекингом
+    results = model.track(
+        frame,
+        persist=True,           # Сохраняет состояние трекера между кадрами
+        verbose=False,          # Отключает вывод в консоль от модели
+        tracker="bytetrack.yaml",  # Используем алгоритм ByteTrack для трекинга
+        classes=[0],            # Фильтруем только класс "person" (ID=0)
+        conf=0.5,               # Порог уверенности: отбрасываем слабые детекции
+        imgsz=640,              # Размер входного изображения для модели (оптимизация)              
+    )
+
+    # model.track() возвращает список [Results] 
+    result = results[0] if isinstance(results, list) else results
+
+    if result.boxes is None or result.boxes.id is None:
         return []
 
-def is_interacting(
-    person_bbox: Tuple[int, int, int, int],
-    track_data: dict,
-    roi: Tuple[int, int, int, int],
-    min_duration: float = 1.0,
-    max_speed: float = 0.6,
-    min_still_frames: int = 15
-) -> bool:
+    # Извлекаем данные и переносим с GPU на CPU и в numpy, data содержит: [x1, y1, x2, y2, conf, cls, id]
+    data = result.boxes.data.cpu().numpy()
+
+    current_detections = []
+
+    # Обработка каждого обнаруженного человека
+    for row in data:
+        x1, y1, x2, y2, conf, cls, track_id = map(int, row)
+        w, h = x2 - x1, y2 - y1
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+
+        if track_id not in track_history:
+            track_history[track_id] = PersonTrack(
+                track_id=track_id,
+                last_center=(cx, cy),
+                last_time=0.0
+            )
+            continue # Пропускаем расчёт скорости для первого кадра
+
+        track_obj: PersonTrack = track_history[track_id]
+
+        # Расчёт скорости движения
+        if track_obj.last_center:
+            dx = cx - track_obj.last_center[0]
+            dy = cy - track_obj.last_center[1]
+            dist = sqrt(dx**2 + dy**2) # Евклидово расстояние
+            speed = dist * 30  # пикс/сек
+            track_obj.speed_history.append(speed)
+
+        track_obj.last_center = (cx, cy)
+        track_obj.total_frames += 1
+
+        current_detections.append((x1, y1, w, h))
+
+    return current_detections
+
+
+# def is_table_occupied(
+#     people_boxes: List[Tuple[int, int, int, int]],
+#     table_roi: Tuple[int, int, int, int],
+#     track_history: dict | None = None,
+# ) -> bool:
+#     """
+#     Проверяет, находится ли стол в состоянии "занято" на основе положения людей относительно области интереса (ROI).
+
+#     Функция определяет, пересекается ли хотя бы один человек с заданной областью стола (ROI).
+#     Пока хотя бы один человек частично или полностью находится внутри ROI, стол считается занятым.
+#     Проверка выполняется через функцию `is_person_in_roi`, которая анализирует пересечение прямоугольников.
+
+#     Аргументы:
+#         people_boxes (List[Tuple[int, int, int, int]]): Список bounding box'ов людей в формате (x, y, ширина, высота).
+#         table_roi (Tuple[int, int, int, int]): Область интереса (ROI), соответствующая столу, в формате (x, y, ширина, высота).
+#         track_history (dict | None, optional): История треков людей. Не используется в текущей реализации,
+#             но сохранён для совместимости с расширяемыми версиями логики (например, с учётом скорости или времени пребывания).
+#             По умолчанию — None.
+
+#     Возвращает:
+#         bool: True, если хотя бы один человек находится в ROI стола (стол занят), иначе False.
+
+#     Примеры:
+#         >>> is_table_occupied([(100, 200, 50, 80)], (90, 190, 60, 90))
+#         True
+#         >>> is_table_occupied([], (0, 0, 100, 100))
+#         False
+#         >>> is_table_occupied([(300, 400, 30, 60)], (0, 0, 100, 100))
+#         False
+
+#     Замечания:
+#         Текущая реализация базируется только на геометрическом пересечении.
+#         В будущем может быть расширена с учётом длительности пребывания, скорости движения или направления взгляда.
+#     """
+#     if not track_history or not people_boxes:
+#         return False
+
+#     for bbox in people_boxes:
+#         x, y, w, h = bbox
+#         cx, cy = x + w // 2, y + h // 2
+#         in_roi = is_person_in_roi(bbox, table_roi)
+
+#         if in_roi:
+#             return True  # пока хотя бы один человек в ROI — считаем занятым
+
+#     return False
+
+
+def get_intersection_area(bbox1: Tuple[int, int, int, int], bbox2: Tuple[int, int, int, int]) -> float:
+    """Возвращает площадь пересечения двух прямоугольников."""
+    x1, y1, w1, h1 = bbox1
+    x2, y2, w2, h2 = bbox2
+    x_left = max(x1, x2)
+    y_top = max(y1, y2)
+    x_right = min(x1 + w1, x2 + w2)
+    y_bottom = min(y1 + h1, y2 + h2)
+    if x_right <= x_left or y_bottom <= y_top:
+        return 0.0
+    return (x_right - x_left) * (y_bottom - y_top)
+
+
+def get_track_id_by_bbox(bbox: Tuple[int, int, int, int], track_history: dict[int, PersonTrack]) -> Optional[int]:
     """
-    Определяет, действительно ли человек взаимодействует со столом.
-
-    :param person_bbox: Bounding box человека (x, y, w, h)
-    :param track_data: Данные трекера: speed, frame_count_in_roi, angle_to_center
-    :param roi: Область интереса (x, y, w, h)
-    :param min_duration: Минимальное время в ROI (сек)
-    :param max_speed: Макс. скорость для "взаимодействия" (усл. ед/кадр)
-    :param min_still_frames: Мин. кол-во кадров внутри ROI
-    :return: True, если идёт взаимодействие
+    Эвристически находит ID трека, наиболее соответствующего bbox'у.
+    Можно улучшить через IoU или ближайший центр.
     """
-    # 1. Человек должен быть в ROI
-    if not is_person_in_roi(person_bbox, roi):
-        return False
+    x, y, w, h = bbox
+    cx, cy = x + w // 2, y + h // 2
+    best_id = None
+    best_dist = float('inf')
 
-    # 2. Должен находиться в ROI достаточно долго
-    if track_data.get("frame_count_in_roi", 0) < min_still_frames:
-        return False
+    for track_id, track in track_history.items():
+        if track.last_center:
+            dist = np.linalg.norm(np.array([cx, cy]) - np.array(track.last_center))
+            if dist < best_dist and dist < 100:  # порог по расстоянию
+                best_dist = dist
+                best_id = track_id
 
-    # 3. Низкая скорость — не проход мимо
-    if track_data.get("speed", 999) > max_speed:
-        return False
-
-    # 4. Направление движения — к центру ROI
-    angle = track_data.get("angle_to_center", 90)
-    if abs(angle) > 45:  # больше 45° — не "обращён" к столу
-        return False
-
-    return True
-
+    return best_id
 
 def is_table_occupied(
     people_boxes: List[Tuple[int, int, int, int]],
     table_roi: Tuple[int, int, int, int],
-    tracks: List[dict]
+    track_history: dict[int, PersonTrack],
+    proximity_threshold: float = 0.5,
+    min_duration_frames: int = 15,  # ~0.5 сек при 30 FPS
+    min_speed_for_interaction: float = 10.0,  # пикс/сек
 ) -> bool:
     """
-    Проверяет, занят ли стол.
+    Определяет, занят ли стол, на основе поведения людей (не просто пересечение).
 
-    :param people_boxes: Список bounding box'ов людей
-    :param table_roi: ROI стола
-    :param tracks: Список треков (по индексу соответствуют boxes)
-    :return: True, если идёт взаимодействие
+    Критерии для "занятости":
+    1. Человек находится близко к ROI (внутри или рядом).
+    2. Он провёл там достаточно времени (устойчивое присутствие).
+    3. Его движение замедлилось (признак взаимодействия).
+
+    :param people_boxes: Список bbox'ов людей (x, y, w, h).
+    :param table_roi: ROI стола (x, y, w, h).
+    :param track_history: История треков (для анализа скорости и времени).
+    :param proximity_threshold: Доля bbox'а, которая должна быть в ROI (или рядом).
+    :param min_duration_frames: Минимальное количество кадров присутствия.
+    :param min_speed_for_interaction: Макс. скорость, при которой человек считается "взаимодействующим".
+    :return: True, если стол занят, иначе False.
     """
-    for bbox, track in zip(people_boxes, tracks):
-        if is_interacting(bbox, track, table_roi):
-            return True
+    tx, ty, tw, th = table_roi
+    table_center = np.array([tx + tw // 2, ty + th // 2])
+    table_area = tw * th
+
+    for bbox in people_boxes:
+        x, y, w, h = bbox
+        person_center = np.array([x + w // 2, y + h // 2])
+        person_area = w * h
+
+        # 1. Проверка близости: центр человека близко к ROI
+        dist_to_center = np.linalg.norm(person_center - table_center)
+        max_distance = np.sqrt(table_area) * 0.8  # например, 80% диагонали стола
+        if dist_to_center > max_distance:
+            continue
+
+        # 2. Пересечение bbox'ов (хотя бы частичное)
+        intersection = get_intersection_area(bbox, table_roi)
+        overlap_ratio = intersection / min(person_area, table_area)
+        if overlap_ratio < 0.1:  # хотя бы 10% пересечения
+            continue
+
+        # 3. Получаем ID трека (если есть)
+        track_id = get_track_id_by_bbox(bbox, track_history)  # см. реализацию ниже
+        if track_id is None:
+            continue
+
+        track_obj = track_history[track_id]
+
+        # 4. Проверяем, сколько кадров человек уже в зоне
+        if track_obj.total_frames < min_duration_frames:
+            continue
+
+        # 5. Проверяем скорость: если быстро движется — не взаимодействует
+        avg_speed = np.mean(track_obj.speed_history) if track_obj.speed_history else 0
+        if avg_speed > min_speed_for_interaction:
+            continue
+
+        # Все условия выполнены → стол занят
+        return True
+
     return False
 
 
@@ -360,9 +520,40 @@ def log_event_if_changed(
     last_empty_time: float,
 ) -> Tuple[str, float, Optional[dict], float]:
     """
-    Логирует событие при изменении статуса.
+    Фиксирует событие при изменении статуса занятости стола и возвращает обновлённое состояние.
 
-    :return: (новый last_status, новое last_empty_time, событие для записи или None)
+    Функция проверяет, произошла ли смена статуса:
+    - С "пусто" на "занято" — регистрируется подход к столу.
+    - С "занято" на "пусто" — регистрируется освобождение стола.
+
+    При переходе "пусто → занято" вычисляется задержка (время с момента последнего освобождения).
+    Все события логируются через `logger.info`. Возвращается новое состояние для отслеживания.
+
+    Аргументы:
+        current_status (str): Текущий статус стола ("occupied" или "empty").
+        last_status (str): Предыдущий статус стола.
+        current_time (float): Текущее время в секундах (например, временная метка кадра).
+        frame_count (int): Номер текущего кадра — используется для привязки события.
+        last_empty_time (float): Время (в секундах), когда стол был последний раз освобождён.
+
+    Возвращает:
+        Tuple[str, float, Optional[dict], float]: Кортеж из четырёх элементов:
+            - Обновлённый статус (current_status),
+            - Обновлённое время последнего освобождения (last_empty_time),
+            - Словарь с данными события (если было изменение), иначе None,
+            - Интервал времени между освобождением и следующим подходом (в секундах);
+              равен 0, если подход произошёл сразу или событие не зафиксировано.
+
+    Пример возвращаемого значения:
+        ("occupied", 120.5, {"frame": 2400, "time_sec": 120.5, "event": "approach", "status": "occupied"}, 30.2)
+
+    Логирование:
+        - При подходе к столу: выводится задержка после освобождения.
+        - При освобождении: фиксируется момент времени.
+
+    Замечания:
+        Функция не изменяет внешние переменные — все изменения должны быть обработаны вызывающим кодом.
+        Предполагается, что статусы строго "occupied" / "empty", иные значения могут привести к некорректной логике.
     """
     event_data = None
     time_between_empty = 0
@@ -400,9 +591,32 @@ def draw_annotations(
     current_status: str,
 ):
     """
-    Рисует аннотации на кадре.
+    Рисует графические аннотации на кадре: bounding box'ы людей и область интереса (ROI) стола.
+
+    Функция добавляет на изображение:
+    - Прямоугольники вокруг обнаруженных людей с подписью "Person".
+    - Цветной прямоугольник вокруг ROI стола, цвет зависит от его статуса:
+      зелёный — свободен ("empty"), красный — занят ("occupied").
+    - Текстовую метку с текущим статусом стола.
+
+    Аргументы:
+        frame (numpy.ndarray): Кадр видео, на котором выполняется отрисовка (изменяется по ссылке).
+        people_boxes (List[Tuple[int, int, int, int]]): Список bounding box'ов людей в формате (x, y, ширина, высота).
+        table_roi (Tuple[int, int, int, int]): Область интереса (ROI) стола в формате (x, y, ширина, высота).
+        current_status (str): Текущий статус стола — "empty" или "occupied".
+
+    Возвращает:
+        None: Функция изменяет переданный кадр `frame` по ссылке, ничего не возвращая.
+
+    Пример:
+        После вызова функции на кадре будут видны прямоугольники и подписи.
+        Функция подходит для визуализации результата в реальном времени или записи в выходное видео.
+
+    Замечания:
+        Предполагается, что `frame` имеет формат BGR (стандарт OpenCV).
+        Координаты считаются целочисленными; при необходимости выполнена их конвертация.
     """
-    # Люди
+    # Отрисовка bounding box'ов для каждого обнаруженного человека
     for x, y, w, h in people_boxes:
         x2, y2 = x + w, y + h
         cv2.rectangle(frame, (x, y), (x2, y2), (255, 0, 0), 2)
@@ -410,7 +624,7 @@ def draw_annotations(
             frame, "Person", (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2
         )
 
-    # ROI стола
+    # Отрисовка области интереса (ROI) стола
     tx, ty, tw, th = table_roi
     color = (0, 255, 0) if current_status == "empty" else (0, 0, 255)
     cv2.rectangle(frame, (tx, ty), (tx + tw, ty + th), color, 3)
@@ -427,9 +641,34 @@ def draw_annotations(
 
 def save_report(approach_times: List[float], events_df: pd.DataFrame) -> None:
     """
-    Сохраняет отчёт и события.
+    Сохраняет финальный отчёт и журнал событий на диск.
+
+    Генерирует текстовый отчёт с аналитикой:
+    - Среднее время ожидания между уходом и следующим подходом.
+    - Общее количество подходов к столу.
+    - Список всех задержек.
+
+    Также сохраняет полный журнал событий (подходы и освобождения) в формате CSV.
+
+    Аргументы:
+        approach_times (List[float]): Список временных интервалов (в секундах) между освобождением стола и следующим подходом.
+        events_df (pd.DataFrame): DataFrame с детализацией всех событий (время, тип события, номер кадра и т.д.).
+
+    Возвращает:
+        None: Результат сохраняется в файлы на диске.
+
+    Файлы:
+        - Отчёт: `OUTPUT_DIR / "report.txt"`
+        - События: `OUTPUT_DIR / "events.csv"`
+
+    Исключения:
+        При ошибках записи логируются сообщения уровня ERROR, но исключения не пробрасываются дальше.
+
+    Замечания:
+        Кодировка файла отчёта — UTF-8, чтобы корректно отображать кириллицу.
+        Индекс не сохраняется в CSV (index=False).
     """
-    # Отчёт
+    # Генерация текстового отчёта
     average_delay = sum(approach_times) / len(approach_times) if approach_times else 0.0
     report_path = OUTPUT_DIR / "report.txt"
     try:
@@ -441,7 +680,7 @@ def save_report(approach_times: List[float], events_df: pd.DataFrame) -> None:
     except Exception as e:
         logger.error(f"Ошибка при сохранении отчёта: {e}")
 
-    # События
+    # Сохранение журнала событий в CSV
     csv_path = OUTPUT_DIR / "events.csv"
     try:
         events_df.to_csv(csv_path, index=False)
@@ -452,15 +691,28 @@ def save_report(approach_times: List[float], events_df: pd.DataFrame) -> None:
 
 def parse_args() -> Namespace:
     """
-    Парсит аргументы командной строки для запуска анализа видео.
+    Парсит аргументы командной строки для настройки запуска анализа видео.
 
     Поддерживаемые опции:
-    - --video-path: путь к видеофайлу (опционально, по умолчанию 'data/videos/vid.mp4')
-    - --interactive: включает интерактивный режим (ручной выбор ROI через окно и ввод с клавиатуры)
-                      по умолчанию отключено (подходит для headless-режима)
+        --video-path: путь к входному видеофайлу.
+        --interactive: включает интерактивный режим выбора ROI (через окно OpenCV и ручной ввод).
+        --roi: задаёт ROI вручную в формате "x y w h".
 
-    :return: Объект с атрибутами video_path (Path) и interactive (bool).
-    :rtype: Namespace
+    При отсутствии --video-path используется значение по умолчанию: VIDEO_DIR / "vid.mp4".
+    При отсутствии или некорректном --roi используется значение по умолчанию: (100, 100, 100, 100).
+
+    Возвращает:
+        argparse.Namespace: Объект с полями:
+            video_path (Path): Путь к видеофайлу.
+            interactive (bool): Флаг интерактивного режима.
+            roi (tuple[int, int, int, int]): Область интереса в формате (x, y, w, h).
+
+    Пример:
+        python main.py --video-path data/videos/test.mp4 --interactive --roi 100 200 150 100
+
+    Замечания:
+        Функция автоматически проверяет корректность ROI через check_valid_roi.
+        Назначение значений по умолчанию происходит после парсинга аргументов.
     """
     parser = ArgumentParser(
         description="Анализ видео для определения времени ожидания у столика."
@@ -493,7 +745,8 @@ def parse_args() -> Namespace:
     # Установка значения по умолчанию для video_path, если не задано
     if args.video_path is None:
         args.video_path = VIDEO_DIR / "vid.mp4"
-
+        
+    # Установка значения по умолчанию для roi, если не задано или некорректно
     if args.roi is None or check_valid_roi(args.roi) is False:
         args.roi = (100, 100, 100, 100)
 

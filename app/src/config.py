@@ -2,6 +2,9 @@ from pathlib import Path
 import logging
 from logging.handlers import RotatingFileHandler
 from enum import Enum
+from collections import deque
+
+from dataclasses import dataclass, field
     
 class ProjectStatus(Enum):
     """
@@ -24,6 +27,24 @@ OUTPUT_DIR: Path = BASE_DIR / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
 CACHE_DIR: Path = BASE_DIR / "cache"
 OUTPUT_DIR.mkdir(exist_ok=True)
+
+
+
+@dataclass
+class PersonTrack:
+    track_id: int
+    frames_in_roi: int = 0
+    total_frames: int = 0
+    speed_history: deque = field(default_factory=lambda: deque(maxlen=30))
+    last_center: tuple =  field(default_factory=tuple)
+    entered_roi_time: float| None  = None
+    last_time: float | None = None
+
+    def __post_init__(self):
+        if self.speed_history is None:
+            self.speed_history = []
+
+
 
 
 # Настройка логирования. 

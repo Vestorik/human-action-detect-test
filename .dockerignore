@@ -1,0 +1,13 @@
+__pycache__
+*.pyc
+.venv
+.env
+.git
+.gitignore
+.python-version
+Dockerfile
+README.md
+
+./app/logging/*
+./app/data/*
+./app/output/*

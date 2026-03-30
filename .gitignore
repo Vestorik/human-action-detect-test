@@ -10,6 +10,9 @@ wheels/
 .venv
 
 
+/docker-compose.yml
+/dockerfile
+
 
 /app/log/*
 !/app/log/.gitkeep
